@@ -6,17 +6,20 @@ pytest.importorskip('pydantic_monty')
 
 import io
 import json
+import posixpath
 import re
+import sys
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Sequence
 from contextlib import AsyncExitStack
-from dataclasses import replace
-from pathlib import Path
+from dataclasses import dataclass, replace
+from pathlib import Path, PureWindowsPath
 from typing import Literal, cast
 
 import anyio
 from pydantic import BaseModel, JsonValue
 from rich.console import Console
 
+import pydantic_ai_pax.runtime.speculative_mode as speculative_mode
 from pydantic_ai import Agent, AgentRunResultEvent, ModelRetry, PartStartEvent, RunContext, Tool
 from pydantic_ai.agent import AbstractAgent, WrapperAgent
 from pydantic_ai.capabilities import (
@@ -29,6 +32,7 @@ from pydantic_ai.capabilities import (
     LocalWorkspace,
     Toolset,
     ValidatedToolArgs,
+    WindowsWorkspace,
     WrapperCapability,
 )
 from pydantic_ai.messages import (
@@ -50,8 +54,9 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition, ToolSelector
 from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolset, FunctionToolset
 from pydantic_ai.usage import RunUsage
-from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace, WorkspaceBackend, WorkspaceRef
+from pydantic_ai.workspaces import LocalWorkspaceBackend, ReadOnlyWorkspace, Workspace, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.code_mode import (
+    CodeModeToolset,
     SpeculativeCallClaimedEvent,
     SpeculativeCallEvictedEvent,
     SpeculativeCallMissedEvent,
@@ -86,6 +91,7 @@ from pydantic_ai_pax.runtime.speculation import Speculation, SpeculationCounters
 from pydantic_ai_pax.runtime.speculative_mode import (
     HOST_GUARDED_TOOLS,
     NATIVE_TOOLS,
+    WORKSPACE_VIRTUAL_PATH,
     ShowSandboxCalls,
     SpeculativeExecution,
     WorkspaceCodeMode,
@@ -198,7 +204,8 @@ async def test_stock_delegates_keep_speculative_plugins_and_workspace(tmp_path: 
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         assert {tool.name for tool in info.function_tools} == {'run_code', 'write_file', 'edit_file', 'load_capability'}
-        assert guidance('read-only').strip() in (info.instructions or '')
+        mount_path = None if posixpath.isabs(str(tmp_path)) else WORKSPACE_VIRTUAL_PATH
+        assert guidance('read-only', mount_path=mount_path).strip() in (info.instructions or '')
         if len(messages) == 1:
             [prompt] = sent_texts(messages)
             prompts.append(prompt)
@@ -1297,6 +1304,182 @@ class TestWorkspaceMount:
         assert second.mount_mode == 'read-write'
         assert second.speculation_stats is code_mode.speculation_stats
 
+    @pytest.mark.parametrize(
+        ('provider', 'directory', 'read_only', 'mode', 'expected_virtual_path', 'expected_mode'),
+        [
+            ('local', '/home/user/project', False, 'read-write', '/home/user/project', 'read-write'),
+            ('local', '/tmp/my project', False, 'read-write', '/tmp/my project', 'read-write'),
+            ('local', '/', False, 'read-only', '/', 'read-only'),
+            ('local', '/home/user/project', True, 'read-write', '/home/user/project', 'read-only'),
+            (
+                'windows',
+                str(PureWindowsPath(r'C:\Users\alice\.code_puppy')),
+                False,
+                'read-write',
+                WORKSPACE_VIRTUAL_PATH,
+                'read-write',
+            ),
+            (
+                'windows',
+                'C:/Users/alice/project',
+                False,
+                'read-write',
+                WORKSPACE_VIRTUAL_PATH,
+                'read-write',
+            ),
+            (
+                'windows',
+                str(PureWindowsPath('D:\\')),
+                True,
+                'read-write',
+                WORKSPACE_VIRTUAL_PATH,
+                'read-only',
+            ),
+            (
+                'windows',
+                str(PureWindowsPath(r'\\server\share\repo')),
+                False,
+                'read-only',
+                WORKSPACE_VIRTUAL_PATH,
+                'read-only',
+            ),
+            (
+                'windows',
+                r'\\?\C:\Users\alice\repo',
+                False,
+                'read-write',
+                WORKSPACE_VIRTUAL_PATH,
+                'read-write',
+            ),
+            (
+                'windows',
+                str(PureWindowsPath(r'\Users\alice')),
+                False,
+                'read-write',
+                WORKSPACE_VIRTUAL_PATH,
+                'read-write',
+            ),
+        ],
+        ids=[
+            'posix-rw',
+            'posix-spaces',
+            'posix-root',
+            'posix-ro-workspace',
+            'windows-drive-rw',
+            'windows-forward-slashes',
+            'windows-drive-root-ro',
+            'windows-unc-ro',
+            'windows-extended-rw',
+            'windows-rooted-relative',
+        ],
+    )
+    async def test_workspace_mount_uses_posix_virtual_path(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        provider: str,
+        directory: str,
+        read_only: bool,
+        mode: Literal['read-write', 'read-only'],
+        expected_virtual_path: str,
+        expected_mode: Literal['read-write', 'read-only'],
+    ) -> None:
+        """`WorkspaceCodeMode` preserves native `host_path` and passes a POSIX-absolute `virtual_path`."""
+        monkeypatch.setattr(speculative_mode, 'MountDir', RecordedMountDir)
+        workspace: Workspace = Workspace(StaticBackend(provider=provider, directory=directory))
+        if read_only:
+            workspace = ReadOnlyWorkspace(workspace)
+        ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), workspace=workspace)
+        code_mode = await WorkspaceCodeMode[None](mount_mode=mode, dynamic_catalog=False, speculate=None).for_run(ctx)
+        wrapper = code_mode.get_wrapper_toolset(FunctionToolset[None]())
+        assert wrapper is not None
+        prepared = await wrapper.for_run(ctx)
+        assert isinstance(prepared, CodeModeToolset)
+        resolved = prepared.mount
+        assert isinstance(resolved, RecordedMountDir)
+        assert resolved.virtual_path == expected_virtual_path
+        assert posixpath.isabs(resolved.virtual_path)
+        assert resolved.host_path == directory
+        assert resolved.mode == expected_mode
+        expected_mount_path = None if posixpath.isabs(directory) else WORKSPACE_VIRTUAL_PATH
+        assert code_mode.mount_path == expected_mount_path
+
+    @pytest.mark.parametrize(
+        ('file_system', 'expected_mode'),
+        [
+            (FileSystem[object](read_only_patterns=[]), 'read-write'),
+            (FileSystem[object](), 'read-only'),
+        ],
+        ids=['read-write', 'read-only'],
+    )
+    async def test_non_posix_workspace_guidance_names_virtual_mount_path(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        file_system: FileSystem[object],
+        expected_mode: Literal['read-write', 'read-only'],
+    ) -> None:
+        """When the workspace mounts at `/workspace` (e.g. Windows), guidance tells the model that path."""
+        monkeypatch.setattr(speculative_mode, 'MountDir', RecordedMountDir)
+        instructions: list[str | None] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            instructions.append(info.instructions)
+            return ModelResponse(parts=[TextPart('done')])
+
+        win_dir = str(PureWindowsPath(r'C:\Users\alice\.code_puppy'))
+        sandbox = speculative_capabilities(SpeculationCounters(), (file_system,))
+        capabilities: list[AbstractCapability[object]] = [
+            StaticWorkspacePlugin(provider='windows', directory=win_dir),
+            file_system,
+            *sandbox,
+        ]
+        await Agent(streamed(respond), capabilities=capabilities).run('go')
+        expected = guidance(expected_mode, mount_path=WORKSPACE_VIRTUAL_PATH).strip()
+        assert expected in (instructions[0] or '')
+        assert f'mounted {expected_mode} at `{WORKSPACE_VIRTUAL_PATH}`' in (instructions[0] or '')
+        assert 'at its real absolute path' not in (instructions[0] or '')
+
+    @pytest.mark.skipif(sys.platform != 'win32', reason='`WindowsWorkspace` runs only on Windows')
+    @pytest.mark.parametrize(
+        ('file_system', 'expected_mode', 'seen', 'kept'),
+        [
+            (FileSystem[object](read_only_patterns=[]), 'read-write', 'original', False),
+            (FileSystem[object](), 'read-only', 'original PermissionError', True),
+        ],
+        ids=['read-write', 'read-only'],
+    )
+    async def test_windows_workspace_mounts_and_runs_pathlib_at_workspace(
+        self,
+        tmp_path: Path,
+        file_system: FileSystem[object],
+        expected_mode: Literal['read-write', 'read-only'],
+        seen: str,
+        kept: bool,
+    ) -> None:
+        """Real `WindowsWorkspace` + real Monty `MountDir` mounts at `/workspace` and honours mount mode."""
+        secret = tmp_path.resolve() / '.env'
+        secret.write_text('original')
+        calls = iter(
+            [ToolCallPart('run_code', {'code': PATHLIB_SNIPPET.format(path=f'{WORKSPACE_VIRTUAL_PATH}/.env')})]
+        )
+        returned: list[object] = []
+        instructions: list[str | None] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            instructions.append(info.instructions)
+            returned.extend(
+                part.content
+                for message in messages
+                for part in message.parts
+                if isinstance(part, ToolReturnPart) and part.tool_name == 'run_code'
+            )
+            return ModelResponse(parts=[next(calls, TextPart('done'))])
+
+        sandbox = speculative_capabilities(SpeculationCounters(), (file_system,))
+        await Agent(streamed(respond), capabilities=[file_system, *sandbox, WindowsWorkspace(tmp_path)]).run('go')
+        assert returned == [seen]
+        assert guidance(expected_mode, mount_path=WORKSPACE_VIRTUAL_PATH).strip() in (instructions[0] or '')
+        assert secret.read_text() == ('original' if kept else 'overwritten')
+
 
 class Sandbox(LocalWorkspaceBackend):
     """A backend that names a provider other than this machine."""
@@ -1332,6 +1515,41 @@ class WindowsPlugin(AbstractCapability[object]):
 
     def get_workspace(self, ctx: RunContext[object], *, ref: WorkspaceRef | None) -> WorkspaceBackend:
         return WindowsHere(self.root)
+
+
+@dataclass(frozen=True, kw_only=True)
+class RecordedMountDir:
+    """In-memory `MountDir` stand-in for testing host-independent POSIX/Windows mount mapping."""
+
+    virtual_path: str
+    host_path: str
+    mode: Literal['read-only', 'read-write', 'overlay'] = 'overlay'
+
+
+@dataclass(frozen=True, kw_only=True)
+class StaticBackend:
+    """Minimal `WorkspaceBackend` returning a fixed `provider` and `working_dir` without host OS checks."""
+
+    provider: str
+    directory: str
+
+    @property
+    def ref(self) -> WorkspaceRef:
+        return WorkspaceRef(provider=self.provider, id=self.directory)
+
+    async def working_dir(self) -> str:
+        return self.directory
+
+
+@dataclass(kw_only=True)
+class StaticWorkspacePlugin(AbstractCapability[object]):
+    """A capability that supplies a `StaticBackend` workspace."""
+
+    provider: str
+    directory: str
+
+    def get_workspace(self, ctx: RunContext[object], *, ref: WorkspaceRef | None) -> WorkspaceBackend:
+        return StaticBackend(provider=self.provider, directory=self.directory)
 
 
 def claimed(*, ready: bool, elapsed_ms: float, launch_id: str = 'l') -> SpeculativeCallClaimedEvent:
